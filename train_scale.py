@@ -19,6 +19,8 @@ import gc
 import json
 import math
 import os
+import queue
+import threading
 import time
 from pathlib import Path
 
@@ -242,6 +244,29 @@ class MixedTokenStream:
             chunks.append(self.bufs[idx][: self.seq_len])
             self.bufs[idx] = self.bufs[idx][self.seq_len :]
         return torch.tensor(chunks, dtype=torch.long)
+
+
+class PrefetchStream:
+    """Runs MixedTokenStream tokenization & HTTP streaming in a background thread."""
+
+    def __init__(self, stream: MixedTokenStream, batch_size: int, maxsize: int = 8):
+        self.stream = stream
+        self.batch_size = batch_size
+        self.q = queue.Queue(maxsize=maxsize)
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def _worker(self):
+        while not self.stop_event.is_set():
+            batch = self.stream.next_batch(self.batch_size)
+            self.q.put(batch)
+
+    def next_batch(self) -> torch.Tensor:
+        return self.q.get()
+
+    def close(self):
+        self.stop_event.set()
 
 
 def build_val_sets(tokenizer, seq_len: int = 256, chunks_per_set: int = 48):
@@ -509,6 +534,7 @@ def main():
             for _ in range(500):
                 next(it, None)
     print("Advanced streaming train iterators past validation slices.", flush=True)
+    prefetch = PrefetchStream(stream, batch_size=args.micro_batch_size, maxsize=8)
 
     tokens_per_step = args.micro_batch_size * args.grad_accum * (args.seq_len - 1)
     total_steps = max(1, math.ceil(args.total_tokens / tokens_per_step))
@@ -547,7 +573,7 @@ def main():
         acc_anchor = 0.0
 
         for _ in range(args.grad_accum):
-            x = stream.next_batch(args.micro_batch_size).to(device, non_blocking=True)
+            x = prefetch.next_batch().to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 h_s_all = backbone(input_ids=x, use_cache=False).last_hidden_state
@@ -642,6 +668,7 @@ def main():
             )
             next_save_tok += args.save_every_tokens
 
+    prefetch.close()
     for h in pre_hooks:
         h.remove()
     print(f"\nDONE! Total elapsed: {(time.time() - t_start)/60:.2f} min", flush=True)
