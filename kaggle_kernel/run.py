@@ -25,9 +25,9 @@ def ensure_transformers():
 if __name__ == "__main__":
     sh("nvidia-smi")
     ensure_transformers()
-    sh("rm -rf lowrank-logit-draft && git clone https://github.com/LucaM185/lowrank-logit-draft.git")
+    sh("rm -rf /tmp/lowrank-logit-draft && git clone https://github.com/LucaM185/lowrank-logit-draft.git /tmp/lowrank-logit-draft")
     sh(
-        f"{sys.executable} -u lowrank-logit-draft/train_draft_head.py "
+        f"{sys.executable} -u /tmp/lowrank-logit-draft/train_draft_head.py "
         "--model_id Qwen/Qwen3.5-0.8B "
         "--rank 64 "
         "--seq_len 256 "

@@ -175,7 +175,7 @@ def compute_svd_init(lm_weight: torch.Tensor, rank: int):
 
 def prepare_token_chunks(tokenizer, split: str, seq_len: int, max_chunks: int):
     """Load WikiText-103 and pack into contiguous fixed-length token sequences."""
-    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split=split)
+    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split=split)
     token_buf = []
     chunks = []
     target_tokens = max_chunks * seq_len
