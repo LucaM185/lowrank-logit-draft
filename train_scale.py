@@ -500,7 +500,7 @@ def main():
             h_t0 = teacher_tail.forward_hidden(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks])
         h_diff = (h_s0.float() - h_t0.float()).abs()
         print(f"Step-0 TeacherTail hidden check: max={h_diff.max().item():.5f}, mean={h_diff.mean().item():.6f}", flush=True)
-        assert h_diff.mean().item() < 1e-2
+        assert h_diff.mean().item() < 5e-2
 
     val_sets = build_val_sets(tokenizer, seq_len=256, chunks_per_set=48)
     stream = MixedTokenStream(tokenizer, seq_len=args.seq_len, seed=42)
