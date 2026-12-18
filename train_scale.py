@@ -319,7 +319,7 @@ def evaluate_split(
     device: torch.device,
     batch_size: int = 2,
     eval_int4: bool = False,
-    ks=(16, 32, 64, 128, 256, 512, 1024),
+    ks=(16, 64, 256, 512, 1024, 2048),
 ):
     backbone.eval()
     draft_head.eval()
@@ -336,6 +336,10 @@ def evaluate_split(
             "top1": {k: 0 for k in ks},
             "top5": {k: 0.0 for k in ks},
             "mass": {k: 0.0 for k in ks},
+            "max_p_draft": [],
+            "hit_256": [],
+            "hit_1024": [],
+            "hit_2048": [],
         }
 
     acc_bf16 = init_acc()
@@ -383,11 +387,22 @@ def evaluate_split(
             acc["nll_student"] += nll_s
             acc["tokens"] += N
 
-            _, d_topk = torch.topk(d_flat, k=max_k, dim=-1)
+            d_top_vals, d_topk = torch.topk(d_flat, k=max_k, dim=-1)
+            # Draft confidence = max probability (top-1 draft prob)
+            d_max_p = (d_top_vals[:, 0] - torch.logsumexp(d_flat, dim=-1)).exp()
+            acc["max_p_draft"].append(d_max_p.cpu())
+
             cum_p = torch.cumsum(torch.gather(p_t, dim=-1, index=d_topk), dim=-1)
             for k in ks:
                 dk = d_topk[:, :k]
-                acc["top1"][k] += (dk == teacher_top1).any(dim=-1).sum().item()
+                h1 = (dk == teacher_top1).any(dim=-1)
+                acc["top1"][k] += h1.sum().item()
+                if k == 256:
+                    acc["hit_256"].append(h1.cpu())
+                elif k == 1024:
+                    acc["hit_1024"].append(h1.cpu())
+                elif k == 2048:
+                    acc["hit_2048"].append(h1.cpu())
                 acc["top5"][k] += (dk.unsqueeze(1) == teacher_top5.unsqueeze(2)).any(dim=-1).float().mean(dim=-1).sum().item()
                 acc["mass"][k] += cum_p[:, k - 1].sum().item()
             del d_flat, log_p_d
@@ -396,6 +411,16 @@ def evaluate_split(
 
     def finalize(acc):
         n = acc["tokens"]
+        conf = torch.cat(acc["max_p_draft"])
+        # Confidence-gated fallback: route lowest-confidence 5% of tokens to full head
+        gated = {}
+        for fb_pct in (0.02, 0.05):
+            thresh = torch.quantile(conf, fb_pct).item()
+            fb_mask = conf <= thresh
+            for k_name, key in (("256", "hit_256"), ("1024", "hit_1024"), ("2048", "hit_2048")):
+                if acc[key]:
+                    hits = torch.cat(acc[key]) | fb_mask
+                    gated[f"r1@{k_name}_fb{int(fb_pct*100)}pct"] = hits.float().mean().item()
         return {
             "tokens": n,
             "draft_kl": acc["draft_kl"] / n,
@@ -405,6 +430,7 @@ def evaluate_split(
             "top1_recall": {str(k): acc["top1"][k] / n for k in ks},
             "top5_recall": {str(k): acc["top5"][k] / n for k in ks},
             "mass_captured": {str(k): acc["mass"][k] / n for k in ks},
+            "gated_recall": gated,
         }
 
     out = {"bf16": finalize(acc_bf16)}
@@ -417,11 +443,13 @@ def evaluate_split(
 def fmt_metrics(label: str, m: dict) -> str:
     r1 = m["top1_recall"]
     ms = m["mass_captured"]
+    gt = m.get("gated_recall", {})
+    fb5 = gt.get("r1@1024_fb5pct", 0.0) * 100
     return (
         f"[{label}] KL_d={m['draft_kl']:.4f} KL_f={m['full_kl']:.5f} "
         f"PPL={m['student_ppl']:.2f}/{m['teacher_ppl']:.2f} | "
-        f"R1@16={r1['16']*100:.1f}% R1@64={r1['64']*100:.1f}% R1@256={r1['256']*100:.2f}% R1@512={r1['512']*100:.2f}% | "
-        f"Mass@256={ms['256']*100:.2f}% Mass@512={ms['512']*100:.2f}%"
+        f"R1@256={r1['256']*100:.2f}% R1@1024={r1['1024']*100:.2f}% R1@2048={r1['2048']*100:.2f}% "
+        f"(fb5%@1024={fb5:.2f}%) | Mass@1024={ms['1024']*100:.2f}%"
     )
 
 
@@ -463,7 +491,8 @@ def main():
     parser.add_argument("--total_tokens", type=int, default=100_000_000)
     parser.add_argument("--lr_draft", type=float, default=3e-3)
     parser.add_argument("--lr_backbone", type=float, default=1.5e-4)
-    parser.add_argument("--anchor_weight", type=float, default=2.0)
+    parser.add_argument("--anchor_weight", type=float, default=6.0)
+    parser.add_argument("--top1_weight", type=float, default=0.5)
     parser.add_argument("--eval_every_tokens", type=int, default=10_000_000)
     parser.add_argument("--save_every_tokens", type=int, default=25_000_000)
     parser.add_argument("--output_dir", type=str, default="runs/wsp_r64")
@@ -608,10 +637,17 @@ def main():
                 d_f = d_chunk.float()
                 lse = torch.logsumexp(d_f, dim=-1)
                 pos = (p_top * d_f.gather(-1, top_idx)).sum(dim=-1)
-                kl_c = (lse - pos - H_top).sum() / float(N * args.grad_accum)
+                kl_vec = lse - pos - H_top
+                # Extra Top-1 CE loss: directly penalizes missing teacher's argmax token!
+                if args.top1_weight > 0.0:
+                    top1_ce = lse - d_f.gather(-1, top_idx[:, :1]).squeeze(-1)
+                    obj_vec = kl_vec + args.top1_weight * top1_ce
+                else:
+                    obj_vec = kl_vec
+                kl_c = obj_vec.sum() / float(N * args.grad_accum)
                 kl_c.backward()
-                draft_kl_val += kl_c.item() * args.grad_accum
-                del d_chunk, d_f, lse, pos, kl_c
+                draft_kl_val += kl_vec.sum().item() / float(N)
+                del d_chunk, d_f, lse, pos, kl_vec, obj_vec, kl_c
 
             # Propagate accumulated draft gradient + anchor gradient back through last 2 layers
             (args.anchor_weight * anchor_loss / args.grad_accum).backward(retain_graph=True)
