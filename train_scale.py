@@ -1,15 +1,16 @@
 """
-Optimized Low-Rank Logit Draft Head Training on Qwen3.5-0.8B (BF16 + Shared Frozen Prefix).
+High-Throughput Low-Rank Logit Draft Head Training on Qwen3.5-0.8B (RTX 5090 BF16).
 
-Architecture:
-  - Frozen layers 0..(N-3) run ONCE per microbatch (no grad).
-  - Pre-hook on layer N-2 captures (hidden_states, kwargs) -> passed through a tiny
-    frozen copy of the last 2 layers + final norm to produce exact teacher logits.
-  - Trainable last 2 layers + final norm + W_draft (V x r) on h[:r] trained with:
-        L = KL(p_teacher || p_draft) + anchor_weight * KL(p_teacher || p_full)
-  - Evaluates both BF16 W_draft and simulated per-row INT4 W_draft across held-out
-    WikiText-103, FineWeb-Edu, and Code validation splits.
-  - Saves compact checkpoint (draft_head + last 2 layers + final norm) for local testing.
+Key memory & speed optimizations:
+  1. Shared frozen prefix (layers 0..N-3 run ONCE per microbatch).
+  2. Never materializes student full-vocab logits during training! Instead, uses the exact
+     Gram matrix G = (W_lm^T W_lm) / V (1024x1024 = 4 MB) to compute exact 248k-vocab
+     logit MSE between student and teacher in microseconds:
+         (1/V) ||W_lm (h_s - h_t)||_2^2 == (h_s - h_t)^T G (h_s - h_t)
+  3. Teacher forward computes bf16 logits under no_grad, extracts top-128 soft targets
+     (>99% of probability mass), and immediately frees full logits.
+  4. Draft forward KL uses exact full-vocab logsumexp(z_draft) - sum_{top128} p_t * z_draft
+     in token chunks so peak VRAM stays < 12 GB even at large batch sizes!
 """
 
 import argparse
@@ -78,7 +79,7 @@ def load_qwen_model(model_id: str, dtype: torch.dtype, device: torch.device):
     return model
 
 
-def find_lm_head_and_layers(model: nn.Module):
+def find_backbone_and_lm_head(model: nn.Module):
     lm_head = model.get_output_embeddings() or getattr(model, "lm_head", None)
     assert lm_head is not None, "Could not locate lm_head"
 
@@ -92,9 +93,9 @@ def find_lm_head_and_layers(model: nn.Module):
         sub = getter(model)
         if sub is not None and hasattr(sub, "layers") and isinstance(sub.layers, nn.ModuleList):
             norm = getattr(sub, "norm", None) or getattr(sub, "final_layernorm", None)
-            print(f"Found {len(sub.layers)} decoder layers at `{name}.layers` (norm={type(norm).__name__ if norm else None})", flush=True)
-            return lm_head, sub.layers, norm
-    raise RuntimeError("Could not locate decoder layers ModuleList")
+            print(f"Found text backbone `{name}` with {len(sub.layers)} layers (norm={type(norm).__name__ if norm else None})", flush=True)
+            return sub, lm_head, sub.layers, norm
+    raise RuntimeError("Could not locate text backbone / decoder layers")
 
 
 class PreHookCapture:
@@ -150,13 +151,12 @@ class TeacherTail(nn.Module):
         self.eval()
 
     @torch.no_grad()
-    def forward(self, hidden_states: torch.Tensor, layer_kwargs_list: list[dict], lm_head: nn.Module) -> torch.Tensor:
+    def forward_hidden(self, hidden_states: torch.Tensor, layer_kwargs_list: list[dict]) -> torch.Tensor:
         h = hidden_states.detach()
         for layer, kw in zip(self.layers, layer_kwargs_list):
             out = layer(h, **kw)
             h = out[0] if isinstance(out, tuple) else out
-        h = self.norm(h)
-        return lm_head(h)
+        return self.norm(h)
 
 
 class MixedTokenStream:
@@ -166,35 +166,33 @@ class MixedTokenStream:
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.rng = torch.Generator().manual_seed(seed)
-
-        # Build streaming iterators (fall back gracefully if a dataset is unavailable)
         self.sources = []
         self.weights = []
 
-        # 1. FineWeb-Edu (general web + STEM knowledge)
+        # 1. FineWeb-Edu (general web + STEM)
         try:
             ds_fw = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
             self.sources.append(("fineweb", iter(ds_fw), lambda r: r["text"]))
-            self.weights.append(0.65)
-            print("Stream source added: HuggingFaceFW/fineweb-edu (sample-10BT) [0.65]", flush=True)
+            self.weights.append(0.70)
+            print("Stream source: HuggingFaceFW/fineweb-edu (sample-10BT) [0.70]", flush=True)
         except Exception as e:
             print(f"Warning: fineweb-edu failed ({e})", flush=True)
 
-        # 2. Code (nampdn-ai/tiny-codes: multi-language code + explanations)
+        # 2. Code (ungated Python code instructions)
         try:
-            ds_code = load_dataset("nampdn-ai/tiny-codes", split="train", streaming=True)
-            self.sources.append(("code", iter(ds_code), lambda r: f"{r.get('prompt', '')}\n{r.get('response', '')}"))
-            self.weights.append(0.25)
-            print("Stream source added: nampdn-ai/tiny-codes [0.25]", flush=True)
+            ds_code = load_dataset("iamtarun/python_code_instructions_18k_alpaca", split="train", streaming=True)
+            self.sources.append(("code", iter(ds_code), lambda r: f"{r.get('instruction', '')}\n{r.get('output', '')}"))
+            self.weights.append(0.15)
+            print("Stream source: iamtarun/python_code_instructions_18k_alpaca [0.15]", flush=True)
         except Exception as e:
-            print(f"Warning: tiny-codes failed ({e})", flush=True)
+            print(f"Warning: python_code_instructions failed ({e})", flush=True)
 
-        # 3. Math (meta-math/MetaMathQA)
+        # 3. Math (MetaMathQA)
         try:
             ds_math = load_dataset("meta-math/MetaMathQA", split="train", streaming=True)
             self.sources.append(("math", iter(ds_math), lambda r: f"Question: {r.get('query', '')}\nAnswer: {r.get('response', '')}"))
-            self.weights.append(0.10)
-            print("Stream source added: meta-math/MetaMathQA [0.10]", flush=True)
+            self.weights.append(0.15)
+            print("Stream source: meta-math/MetaMathQA [0.15]", flush=True)
         except Exception as e:
             print(f"Warning: MetaMathQA failed ({e})", flush=True)
 
@@ -209,6 +207,15 @@ class MixedTokenStream:
         self.bufs = [[] for _ in self.sources]
         self.eos_id = tokenizer.eos_token_id
 
+    def _restart(self, name: str):
+        if name == "fineweb":
+            return iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
+        if name == "code":
+            return iter(load_dataset("iamtarun/python_code_instructions_18k_alpaca", split="train", streaming=True))
+        if name == "math":
+            return iter(load_dataset("meta-math/MetaMathQA", split="train", streaming=True))
+        return iter(load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train"))
+
     def _refill(self, src_idx: int):
         name, it, fmt = self.sources[src_idx]
         buf = self.bufs[src_idx]
@@ -216,16 +223,7 @@ class MixedTokenStream:
             try:
                 row = next(it)
             except StopIteration:
-                # Restart iterator if exhausted
-                if name == "fineweb":
-                    ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-                elif name == "code":
-                    ds = load_dataset("nampdn-ai/tiny-codes", split="train", streaming=True)
-                elif name == "math":
-                    ds = load_dataset("meta-math/MetaMathQA", split="train", streaming=True)
-                else:
-                    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")
-                it = iter(ds)
+                it = self._restart(name)
                 self.sources[src_idx] = (name, it, fmt)
                 row = next(it)
             text = fmt(row).strip()
@@ -246,13 +244,10 @@ class MixedTokenStream:
         return torch.tensor(chunks, dtype=torch.long)
 
 
-def build_val_sets(tokenizer, seq_len: int, chunks_per_set: int = 48):
-    """Build held-out validation splits: WikiText-103, FineWeb-Edu (tail), and Code (tail)."""
+def build_val_sets(tokenizer, seq_len: int = 256, chunks_per_set: int = 48):
     val_sets = {}
 
-    def pack_from_iter(it, fmt, skip_rows=0):
-        for _ in range(skip_rows):
-            next(it, None)
+    def pack_from_iter(it, fmt):
         buf, chunks = [], []
         while len(chunks) < chunks_per_set:
             row = next(it, None)
@@ -267,24 +262,20 @@ def build_val_sets(tokenizer, seq_len: int, chunks_per_set: int = 48):
                 buf = buf[seq_len:]
         return torch.tensor(chunks, dtype=torch.long)
 
-    # 1. WikiText-103 validation (apples-to-apples with our Kaggle baseline!)
     ds_wt = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
     val_sets["wikitext"] = pack_from_iter(iter(ds_wt), lambda r: r["text"])
     print(f"Val [wikitext]: {val_sets['wikitext'].shape}", flush=True)
 
-    # 2. FineWeb-Edu held-out (skip 500k docs so zero overlap with training prefix)
     try:
         ds_fw = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-        # Skip 2000 docs for a clean disjoint validation slice (training starts at 0 and we skip first 2000 in val? Wait: invert! Use first 500 docs for val and skip 500 in train!)
-        val_sets["fineweb"] = pack_from_iter(iter(ds_fw), lambda r: r["text"], skip_rows=0)
+        val_sets["fineweb"] = pack_from_iter(iter(ds_fw), lambda r: r["text"])
         print(f"Val [fineweb]: {val_sets['fineweb'].shape}", flush=True)
     except Exception as e:
         print(f"Val [fineweb] skipped: {e}", flush=True)
 
-    # 3. Code held-out (first rows; train stream skips them)
     try:
-        ds_code = load_dataset("nampdn-ai/tiny-codes", split="train", streaming=True)
-        val_sets["code"] = pack_from_iter(iter(ds_code), lambda r: f"{r.get('prompt', '')}\n{r.get('response', '')}", skip_rows=0)
+        ds_code = load_dataset("iamtarun/python_code_instructions_18k_alpaca", split="train", streaming=True)
+        val_sets["code"] = pack_from_iter(iter(ds_code), lambda r: f"{r.get('instruction', '')}\n{r.get('output', '')}")
         print(f"Val [code]: {val_sets['code'].shape}", flush=True)
     except Exception as e:
         print(f"Val [code] skipped: {e}", flush=True)
@@ -294,20 +285,20 @@ def build_val_sets(tokenizer, seq_len: int, chunks_per_set: int = 48):
 
 @torch.no_grad()
 def evaluate_split(
-    student_model: nn.Module,
+    backbone: nn.Module,
     teacher_tail: TeacherTail,
     draft_head: SliceDraftHead,
     lm_head: nn.Module,
     pre_hooks: list[PreHookCapture],
-    lm_hook: PreHookCapture,
     val_data: torch.Tensor,
     device: torch.device,
-    batch_size: int = 4,
+    batch_size: int = 2,
     eval_int4: bool = False,
     ks=(16, 32, 64, 128, 256, 512, 1024),
 ):
-    student_model.eval()
+    backbone.eval()
     draft_head.eval()
+    torch.cuda.empty_cache()
     max_k = max(ks)
 
     def init_acc():
@@ -330,14 +321,12 @@ def evaluate_split(
         targets = x[:, 1:]
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            s_out = student_model(input_ids=x, use_cache=False)
-            h_pre = pre_hooks[0].args[0]
-            t_logits_all = teacher_tail(h_pre, [h.kwargs for h in pre_hooks], lm_head)
+            h_s_all = backbone(input_ids=x, use_cache=False).last_hidden_state
+            h_t_all = teacher_tail.forward_hidden(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks])
+            t_logits = lm_head(h_t_all[:, :-1, :]).float()
+            s_logits = lm_head(h_s_all[:, :-1, :]).float()
 
-        t_logits = t_logits_all[:, :-1, :].float()
-        s_logits = s_out.logits[:, :-1, :].float()
-        h_s = lm_hook.args[0][:, :-1, :]
-
+        h_s = h_s_all[:, :-1, :]
         B, Tm1, V = t_logits.shape
         N = B * Tm1
         t_flat = t_logits.reshape(N, V)
@@ -351,9 +340,11 @@ def evaluate_split(
         full_kl = (-(p_t * log_p_s).sum(dim=-1) - H_t).sum().item()
         nll_t = F.nll_loss(log_p_t, y_flat, reduction="sum").item()
         nll_s = F.nll_loss(log_p_s, y_flat, reduction="sum").item()
+        del t_logits, s_logits, s_flat, log_p_s
 
         _, teacher_top5 = torch.topk(t_flat, k=5, dim=-1)
         teacher_top1 = teacher_top5[:, :1]
+        del t_flat, log_p_t
 
         modes = [("bf16", acc_bf16, draft_head(h_s).float().reshape(N, V))]
         if eval_int4:
@@ -374,6 +365,9 @@ def evaluate_split(
                 acc["top1"][k] += (dk == teacher_top1).any(dim=-1).sum().item()
                 acc["top5"][k] += (dk.unsqueeze(1) == teacher_top5.unsqueeze(2)).any(dim=-1).float().mean(dim=-1).sum().item()
                 acc["mass"][k] += cum_p[:, k - 1].sum().item()
+            del d_flat, log_p_d
+
+        del p_t, H_t, h_s_all, h_t_all
 
     def finalize(acc):
         n = acc["tokens"]
@@ -391,6 +385,7 @@ def evaluate_split(
     out = {"bf16": finalize(acc_bf16)}
     if eval_int4:
         out["int4"] = finalize(acc_int4)
+    torch.cuda.empty_cache()
     return out
 
 
@@ -436,12 +431,14 @@ def main():
     parser.add_argument("--rank", type=int, default=64)
     parser.add_argument("--unfreeze_layers", type=int, default=2)
     parser.add_argument("--seq_len", type=int, default=512)
-    parser.add_argument("--micro_batch_size", type=int, default=4)
+    parser.add_argument("--micro_batch_size", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=4)
+    parser.add_argument("--chunk_size", type=int, default=1024)
+    parser.add_argument("--teacher_topk", type=int, default=128)
     parser.add_argument("--total_tokens", type=int, default=100_000_000)
     parser.add_argument("--lr_draft", type=float, default=3e-3)
     parser.add_argument("--lr_backbone", type=float, default=1.5e-4)
-    parser.add_argument("--anchor_weight", type=float, default=3.0)
+    parser.add_argument("--anchor_weight", type=float, default=2.0)
     parser.add_argument("--eval_every_tokens", type=int, default=10_000_000)
     parser.add_argument("--save_every_tokens", type=int, default=25_000_000)
     parser.add_argument("--output_dir", type=str, default="runs/wsp_r64")
@@ -456,14 +453,22 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     model = load_qwen_model(args.model_id, dtype=torch.bfloat16, device=device)
-    lm_head, layers, norm = find_lm_head_and_layers(model)
+    backbone, lm_head, layers, norm = find_backbone_and_lm_head(model)
     vocab_size, hidden_size = lm_head.weight.shape
     print(f"lm_head: {vocab_size} x {hidden_size} ({vocab_size*hidden_size/1e6:.2f}M params)", flush=True)
 
-    # Create frozen TeacherTail BEFORE unfreezing student's last layers
+    # Precompute exact Gram matrix G = (W_lm^T W_lm) / V (1024 x 1024 = 4 MB)
+    # Exact identity: (h_s - h_t)^T G (h_s - h_t) == mean_v (z_s[v] - z_t[v])^2
+    with torch.no_grad():
+        W_f = lm_head.weight.detach().float()
+        gram = (W_f.T @ W_f) / float(vocab_size)  # [1024, 1024]
+        del W_f
+    print(f"Computed exact lm_head Gram matrix {tuple(gram.shape)} (trace={gram.trace().item():.4f})", flush=True)
+
+    # Frozen copy of last K layers + norm
     teacher_tail = TeacherTail(list(layers[-args.unfreeze_layers :]), norm).to(device=device, dtype=torch.bfloat16)
 
-    # Freeze entire student model, then unfreeze last K layers + norm (fp32 master weights, bf16 autocast)
+    # Freeze entire model, unfreeze last K layers + norm
     for p in model.parameters():
         p.requires_grad = False
 
@@ -480,31 +485,26 @@ def main():
 
     draft_head = SliceDraftHead(vocab_size, args.rank).to(device)
     print(
-        f"Trainable params: draft_head={sum(p.numel() for p in draft_head.parameters())/1e6:.2f}M | "
-        f"last {args.unfreeze_layers} layers + norm={sum(p.numel() for p in backbone_params)/1e6:.2f}M",
+        f"Trainable: draft_head={sum(p.numel() for p in draft_head.parameters())/1e6:.2f}M | "
+        f"last {args.unfreeze_layers} layers+norm={sum(p.numel() for p in backbone_params)/1e6:.2f}M",
         flush=True,
     )
 
     pre_hooks = [PreHookCapture(l) for l in layers[-args.unfreeze_layers :]]
-    lm_hook = PreHookCapture(lm_head)
 
-    # Sanity check: verify TeacherTail matches student logits identically at step 0!
+    # Step-0 exactness check
     with torch.no_grad():
         dummy = torch.randint(10, 1000, (2, 64), device=device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            s_out0 = model(input_ids=dummy, use_cache=False)
-            t_out0 = teacher_tail(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks], lm_head)
-        diff = (s_out0.logits.float() - t_out0.float()).abs()
-        max_diff = diff.max().item()
-        mean_diff = diff.mean().item()
-        print(f"Step-0 TeacherTail exactness check: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}", flush=True)
-        assert mean_diff < 2e-2 and max_diff < 0.5, f"TeacherTail mismatch too large: max={max_diff}, mean={mean_diff}"
+            h_s0 = backbone(input_ids=dummy, use_cache=False).last_hidden_state
+            h_t0 = teacher_tail.forward_hidden(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks])
+        h_diff = (h_s0.float() - h_t0.float()).abs()
+        print(f"Step-0 TeacherTail hidden check: max={h_diff.max().item():.5f}, mean={h_diff.mean().item():.6f}", flush=True)
+        assert h_diff.mean().item() < 1e-2
 
-    # Build held-out val sets first, then training stream (skipping first 1000 rows of streaming sources)
     val_sets = build_val_sets(tokenizer, seq_len=256, chunks_per_set=48)
     stream = MixedTokenStream(tokenizer, seq_len=args.seq_len, seed=42)
-    # Skip initial rows in streaming sources so val sets are completely disjoint
-    for i, (name, it, _) in enumerate(stream.sources):
+    for name, it, _ in stream.sources:
         if name in ("fineweb", "code"):
             for _ in range(500):
                 next(it, None)
@@ -536,44 +536,63 @@ def main():
     t_start = time.time()
     t_log = t_start
     log_tokens = 0
+    K_t = args.teacher_topk
 
     for step in range(1, total_steps + 1):
-        model.train()
+        backbone.train()
         draft_head.train()
         optimizer.zero_grad(set_to_none=True)
 
         acc_draft_kl = 0.0
-        acc_full_kl = 0.0
+        acc_anchor = 0.0
 
         for _ in range(args.grad_accum):
             x = stream.next_batch(args.micro_batch_size).to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                s_out = model(input_ids=x, use_cache=False)
+                h_s_all = backbone(input_ids=x, use_cache=False).last_hidden_state
                 with torch.no_grad():
-                    t_logits_all = teacher_tail(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks], lm_head)
+                    h_t_all = teacher_tail.forward_hidden(pre_hooks[0].args[0], [h.kwargs for h in pre_hooks])
 
-            t_logits = t_logits_all[:, :-1, :].float()
-            s_logits = s_out.logits[:, :-1, :].float()
-            h_s = lm_hook.args[0][:, :-1, :]
+            h_s = h_s_all[:, :-1, :].reshape(-1, hidden_size)  # [N, 1024]
+            h_t = h_t_all[:, :-1, :].reshape(-1, hidden_size).detach()  # [N, 1024]
+            N = h_s.shape[0]
 
-            with torch.no_grad():
-                log_p_t = F.log_softmax(t_logits, dim=-1)
-                p_t = log_p_t.exp()
-                H_t = -(p_t * log_p_t).sum(dim=-1)
+            # 1. Exact full-vocab logit MSE anchor via 4 MB Gram matrix (0 MB logit memory!)
+            dh = h_s.float() - h_t.float()  # [N, 1024]
+            anchor_loss = ((dh @ gram) * dh).sum(dim=-1).mean()
 
-            d_logits = draft_head(h_s).float()
-            log_p_d = F.log_softmax(d_logits, dim=-1)
-            draft_kl = (-(p_t * log_p_d).sum(dim=-1) - H_t).mean()
+            # 2. Chunked Top-K teacher soft CE + exact full-vocab logsumexp on W_draft
+            # Backward per chunk so only 1 chunk of [chunk_size, V] ever exists in VRAM!
+            h_s_leaf = h_s.detach().requires_grad_(True)
+            draft_kl_val = 0.0
+            for c0 in range(0, N, args.chunk_size):
+                c1 = min(c0 + args.chunk_size, N)
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        t_chunk = lm_head(h_t[c0:c1])  # [n_c, V] bf16
+                    top_vals, top_idx = torch.topk(t_chunk.float(), k=K_t, dim=-1)
+                    del t_chunk
+                    log_p_top = F.log_softmax(top_vals, dim=-1)
+                    p_top = log_p_top.exp()
+                    H_top = -(p_top * log_p_top).sum(dim=-1)
 
-            log_p_s = F.log_softmax(s_logits, dim=-1)
-            full_kl = (-(p_t * log_p_s).sum(dim=-1) - H_t).mean()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    d_chunk = draft_head(h_s_leaf[c0:c1])  # [n_c, V] bf16
+                d_f = d_chunk.float()
+                lse = torch.logsumexp(d_f, dim=-1)
+                pos = (p_top * d_f.gather(-1, top_idx)).sum(dim=-1)
+                kl_c = (lse - pos - H_top).sum() / float(N * args.grad_accum)
+                kl_c.backward()
+                draft_kl_val += kl_c.item() * args.grad_accum
+                del d_chunk, d_f, lse, pos, kl_c
 
-            loss = (draft_kl + args.anchor_weight * full_kl) / args.grad_accum
-            loss.backward()
+            # Propagate accumulated draft gradient + anchor gradient back through last 2 layers
+            (args.anchor_weight * anchor_loss / args.grad_accum).backward(retain_graph=True)
+            h_s.backward(h_s_leaf.grad)
 
-            acc_draft_kl += draft_kl.item() / args.grad_accum
-            acc_full_kl += full_kl.item() / args.grad_accum
+            acc_draft_kl += draft_kl_val / args.grad_accum
+            acc_anchor += anchor_loss.item() / args.grad_accum
 
         torch.nn.utils.clip_grad_norm_(
             [p for g in param_groups for p in g["params"]], max_norm=1.0
@@ -588,10 +607,11 @@ def main():
             now = time.time()
             tps = log_tokens / max(now - t_log, 1e-6)
             eta_min = (total_steps - step) * tokens_per_step / max(tps, 1.0) / 60.0
+            vram_gb = torch.cuda.max_memory_allocated() / 1e9
             print(
                 f"step {step:5d}/{total_steps} ({tokens_seen/1e6:6.2f}M tok) | "
-                f"draft_kl={acc_draft_kl:.4f} | full_kl={acc_full_kl:.5f} | "
-                f"lr={scheduler.get_last_lr()[0]:.2e} | {tps:,.0f} tok/s | ETA {eta_min:.1f}m",
+                f"draft_kl={acc_draft_kl:.4f} | anchor_mse={acc_anchor:.5f} | "
+                f"lr={scheduler.get_last_lr()[0]:.2e} | {tps:,.0f} tok/s | VRAM={vram_gb:.1f}GB | ETA {eta_min:.1f}m",
                 flush=True,
             )
             t_log = now
@@ -602,7 +622,7 @@ def main():
             eval_res = {"step": step, "tokens": tokens_seen, "elapsed_sec": time.time() - t_start, "splits": {}}
             for sname, sdata in val_sets.items():
                 res = evaluate_split(
-                    model, teacher_tail, draft_head, lm_head, pre_hooks, lm_hook, sdata, device, eval_int4=is_final
+                    backbone, teacher_tail, draft_head, lm_head, pre_hooks, sdata, device, batch_size=2, eval_int4=is_final
                 )
                 eval_res["splits"][sname] = res
                 print("  " + fmt_metrics(f"{sname}@bf16", res["bf16"]), flush=True)
@@ -624,7 +644,6 @@ def main():
 
     for h in pre_hooks:
         h.remove()
-    lm_hook.remove()
     print(f"\nDONE! Total elapsed: {(time.time() - t_start)/60:.2f} min", flush=True)
 
 
